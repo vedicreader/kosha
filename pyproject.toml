@@ -28,12 +28,11 @@ dependencies = [
 Repository = "https://github.com/vedicreader/kosha"
 Documentation = "https://vedicreader.github.io/kosha/"
 
-[project.entry-points.nbdev]
-kosha = "kosha._modidx:d"
-
 [project.entry-points.pyskills]
 kosha = "kosha.skill"
 
+[project.entry-points.fastship]
+kosha = "kosha._modidx:d"
 [project.scripts]
 kosha = "kosha.cli:main"
 kosha-mcp = "kosha.mcp:main"
@@ -47,14 +46,21 @@ packages = ["kosha"]
 [tool.hatch.build.targets.sdist]
 include = ["/kosha", "/pyproject.toml", "/README.md"]
 
-[tool.nbdev]
-lib_name = "kosha"
-lib_path = "kosha"
-
+[tool.fastship]
+ship-path = "nbs"
+lib-name = "kosha"
+lib-path = "kosha"
+math = "dollars"
+title = "koshas"
+site-url = "https://vedicreader.github.io/kosha"
+description = "kosha (कोश) — a treasury of your repo and environment context for coding agents. FTS5 + vector search + call graph, no LLMs required."
+open-graph = true
+twitter-card = true
+toc = true
 [project.optional-dependencies]
 dev = [
     "mcp>=1.2.0",
-    "nbdev>=3.3.25",
+    "fastship>=0.1.56; python_version >= '3.11'",
     "notebook>=7.5.5",
     "slopometer>=0.0.1",
 ]
