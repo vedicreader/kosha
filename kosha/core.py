@@ -18,7 +18,7 @@ __all__ = ['CODE_FORMAT', 'LANG_INDEX', 'repo_skip_folder_re', 'strict_skip_file
 import ast, os, re, sys, tomllib
 import numpy as np
 from ast import get_source_segment as gs
-from collections import defaultdict, Counter
+from collections import defaultdict, Counter, deque
 from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, PathDistribution
 from fastcore.all import (Path, first, patch, timed_cache, L, merge, AttrDict, bind, num_cpus,
@@ -32,18 +32,27 @@ from litesearch.core import database, process_content, content_id, rerank_hits, 
 from litesearch.api import DTYPE, Index
 
 # %% #563987a46284072b
+_BODIES = ('body', 'handlers', 'orelse', 'finalbody', 'cases')
+def _stmts(tree):
+    "The statements of `tree` in `ast.walk`'s order, skipping the expressions, which hold no import or def and are most of the nodes."
+    q = deque([tree])
+    while q:
+        n = q.popleft(); yield n
+        for f in _BODIES:
+            if type(v := getattr(n, f, None)) is list: q.extend(v)
+
 @timed_cache(maxsize=4096)
 def parse(code=None, p=None):
     "Parse `code` or the file `p` and return (tree, imports, top-level defs, defs plus call-assigned names, import paths)."
     if not code and not p: return None, {}, set(), set(), {}
     try: tree = ast.parse(Path(p).read_text(errors='replace') if not code else code)
     except SyntaxError: return None, {}, set(), set(), {}
-    [setattr(c,'parent',n) for n in ast.walk(tree) for c in ast.iter_child_nodes(n)]
+    for c in tree.body: c.parent = tree   # `is_top` and the graph read only whether a node's parent is the module: linking every node cost most of a parse
     is_top = lambda n: isinstance(getattr(n,'parent',None), ast.Module)
     is_fn  = lambda n: isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef))
     is_nm  = lambda n: isinstance(n, ast.Name)
     imp, imp2mod, top = {}, {}, set()
-    for n in ast.walk(tree):
+    for n in _stmts(tree):
         if is_fn(n) and is_top(n): top.add(n.name)
         elif isinstance(n, ast.Import):
             for a in n.names: imp[a.asname or a.name.split('.')[0]] = a.name.split('.')[0]
@@ -178,6 +187,8 @@ class Kosha:
 		self.env_pd.create(from_pkg=str, to_pkg=str, n_modules=int, if_not_exists=True, pk=['from_pkg','to_pkg'])
 		self.code_rd.create(from_module=str, to_pkg=str, n_files=int, if_not_exists=True, pk=['from_module','to_pkg'])
 		self.code_fi.create(path=str, to_pkg=str, if_not_exists=True, pk=['path','to_pkg'])
+		self.code_ef = self.codedb.t.repo_empty_files   # files that hold no chunk (an `__init__.py` of imports), with the mtime they were read at
+		self.code_ef.create(path=str, mtime=float, pk='path', if_not_exists=True)
 		for st in (self.code_st, self.env_st, self.pkg_st):
 			try: st.db.execute(f"create index if not exists [{st.name}_name] on [{st.name}](json_extract(metadata,'$.name'))")
 			except Exception: pass
@@ -246,16 +257,18 @@ def enrich_chunks(content: L) -> L:
 		except: return set()
 	all_map = merge(*assigns.filter(lambda d: '__all__' in _c(d)).map(lambda d: {_m(d,'path'): _get__all(d)}))
 	fwa = set(all_map)
-	def _enrich(d):
-		nm, pth, src = _m(d,'name'), _m(d,'path'), _c(d)
-		tree, *_ = parse(src)
+	def _tree(src):
+		# one bare parse a chunk: `parse`'s import scan and parent links are for the call graph, and cost three quarters of the indexing time here
+		try: return ast.parse(src)
+		except SyntaxError: return None
+	def _enrich(d, tree):
+		nm, pth = _m(d,'name'), _m(d,'path')
 		try: doc = ast.get_docstring(tree.body[0]) if tree and tree.body else None
 		except: doc = None
 		pub = dict(docstring=doc,public_api=(nm in all_map[pth]) if pth in fwa else bool(nm and not nm.startswith('_')))
 		return d | {'metadata': d['metadata'] | pub}
-	def _cls_methods(d):
+	def _cls_methods(d, tree):
 		src, m = _c(d), d['metadata']
-		tree, *_ = parse(src)
 		if tree is None or not tree.body: return L()
 		cls = tree.body[0]
 		if not isinstance(cls, ast.ClassDef): return L()
@@ -266,8 +279,11 @@ def enrich_chunks(content: L) -> L:
 			public_api=pub and (not n.name.startswith('_') or n.name.startswith('__')),
 			docstring=ast.get_docstring(n), lineno=off+n.lineno, end_lineno=off+(n.end_lineno or n.lineno))}
 		return L(cls.body).filter(is_fn).map(mk)
-	enriched = non_assigns.map(_enrich)
-	return enriched + enriched.filter(lambda d: d['metadata'].get('type')=='ClassDef').map(_cls_methods).concat()
+	enriched, methods = L(), L()
+	for d in non_assigns:   # each tree dropped as soon as it is read: ten thousand held at once made the collector walk them all, again and again
+		t = _tree(_c(d)); enriched.append(e := _enrich(d, t))
+		if e['metadata'].get('type')=='ClassDef': methods += _cls_methods(e, t)
+	return enriched + methods
 
 # %% #7451e504be3f89b4
 os.environ['TOKENIZERS_PARALLELISM']='false'  # to suppress warnings from tokenizers
@@ -452,6 +468,8 @@ def update_repo(self:Kosha,
     dir = Path(dir or self.root)
     self._heal(self.code_st)
     known = {r['path']: r['uploaded_at'] for r in self.code_st(select='path, uploaded_at') if r['path']}
+    kept = set(known)   # the paths that hold chunks; a file with none is known by its stamp alone, so an unchanged one is not read again
+    known |= {r['path']: r['mtime'] for r in self.code_ef()}
     fs = None if files is None else {str(Path(f).resolve()) for f in files}
     inf = lambda f: fs is None or str(Path(f).resolve()) in fs
     all_files = L(dir2files(str(dir), strict_skip_file_re, repo_skip_folder_re,exts=exts, **kwargs)).filter(inf)
@@ -460,8 +478,10 @@ def update_repo(self:Kosha,
     rm = L(known.keys()).filter(lambda k: k not in all_str and inf(k) and any(Path(k).is_relative_to(d) for d in dirs))
     ch = all_files if force else L(all_files).filter(lambda f: str(f) not in known or known[str(f)] != f.stat().st_mtime)
     if rm:
-        self.code_st.delete_where(where=f'path in ({",".join(rm.map(repr))})')
-        self.code_st.rebuild_index()  # drop ANN entries orphaned by deleted files
+        self.code_ef.delete_where(where=f'path in ({",".join(rm.map(repr))})')
+        if kept & set(rm):
+            self.code_st.delete_where(where=f'path in ({",".join(rm.map(repr))})')
+            self.code_st.rebuild_index()  # drop ANN entries orphaned by deleted files
     if not ch:
         if rm: self._repo_deps(dir, [], rm)
         return
@@ -481,8 +501,11 @@ def update_repo(self:Kosha,
     content = L([_parse(f) for f in tqdm(ch,f'parse files from {dir}')]).concat()
     content = enrich_chunks(content.map(lambda d: d | fn(d))) if content else L()
     # `sync` scopes by the paths in `content`, so a file cut down to imports and `__all__` would keep its old rows
-    if empty := set(map(str, ch)) - {d.get('path') for d in content}:
-        self.code_st.delete_where(where=f'path in ({",".join(map(repr, sorted(empty)))})')
+    empty = set(map(str, ch)) - {d.get('path') for d in content}
+    self.code_ef.delete_where(where=f'path in ({",".join(map(repr, sorted(set(map(str, ch)) - empty)))})')
+    if empty: self.code_ef.insert_all([dict(path=p, mtime=mt[p]) for p in sorted(empty)], replace=True)
+    if empty & kept:
+        self.code_st.delete_where(where=f'path in ({",".join(map(repr, sorted(empty & kept)))})')
         self.code_st.rebuild_index()
     if not content: return self._repo_deps(dir, ch, rm)
     res = self.code_st.sync(content, key_col='path', emb_fn=self.emb_doc, embed=embed, force=force)
